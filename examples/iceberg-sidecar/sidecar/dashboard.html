@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>duck-sidecar · downward data flow</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #2a2f3a; --text: #e6e8ec; --muted: #8b93a3;
+    --up: #7aa2f7; --lake: #e0af68; --duck: #f5d547; --app: #9ece6a; --bad: #f7768e;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  main { max-width: 1180px; margin: 0 auto; padding: 28px 24px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+  code, .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+
+  .flow { display: grid; grid-template-columns: 1fr 56px 1fr 56px 1fr 56px 1fr; align-items: stretch; }
+  .node { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 14px 12px;
+          border-top: 3px solid var(--c); transition: box-shadow .4s, transform .4s; min-height: 150px; }
+  .node.flash { box-shadow: 0 0 0 2px var(--c), 0 0 28px -4px var(--c); transform: translateY(-2px); }
+  .node h3 { margin: 0 0 2px; font-size: 14px; color: var(--c); }
+  .node .role { font-size: 11.5px; color: var(--muted); margin-bottom: 10px; }
+  .kv { font-size: 12.5px; display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; }
+  .kv span:nth-child(odd) { color: var(--muted); }
+  .kv span:nth-child(even) { text-align: right; font-family: ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+  .edge { position: relative; display: flex; align-items: center; justify-content: center; }
+  .edge::before { content: ""; position: absolute; left: 4px; right: 10px; top: 50%; height: 2px;
+                  background: repeating-linear-gradient(90deg, var(--muted) 0 6px, transparent 6px 12px);
+                  background-size: 12px 2px; animation: flow 0.9s linear infinite; opacity: .55; }
+  .edge::after { content: ""; position: absolute; right: 4px; top: calc(50% - 5px);
+                 border-left: 8px solid var(--muted); border-top: 5px solid transparent; border-bottom: 5px solid transparent; opacity: .7; }
+  .edge.hot::before { background: repeating-linear-gradient(90deg, var(--duck) 0 6px, transparent 6px 12px);
+                      background-size: 12px 2px; opacity: 1; animation-duration: .35s; }
+  .edge label { position: absolute; top: calc(50% + 8px); font-size: 10px; color: var(--muted); white-space: nowrap; }
+  @keyframes flow { to { background-position: 12px 0; } }
+
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+  .ok { background: color-mix(in srgb, var(--app) 18%, transparent); color: var(--app); }
+  .lag { background: color-mix(in srgb, var(--lake) 18%, transparent); color: var(--lake); }
+  .err { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
+
+  .grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; margin-top: 22px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .card h2 { font-size: 13px; margin: 0 0 10px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  td, th { padding: 5px 6px; border-bottom: 1px solid var(--line); text-align: left; }
+  th { color: var(--muted); font-weight: 500; }
+  td.num { text-align: right; font-family: ui-monospace, Consolas, monospace; }
+  .events { max-height: 330px; overflow: auto; font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+  .ev { padding: 4px 0; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: 64px 62px 1fr; gap: 8px; }
+  .ev .t { color: var(--muted); }
+  .k-SWAP, .k-LOAD { color: var(--duck); } .k-DETECT { color: var(--lake); } .k-ERROR { color: var(--bad); } .k-START { color: var(--up); }
+  .big { font-size: 28px; font-weight: 650; font-family: ui-monospace, Consolas, monospace; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 14px; line-height: 1.6; }
+  @media (max-width: 900px) { .flow { grid-template-columns: 1fr; } .edge { height: 34px; } .edge::before, .edge::after { display: none; } .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Downward data flow: Trino → Iceberg on MinIO → DuckDB sidecar → app</h1>
+  <div class="sub">One-way. The sidecar only reads the catalog and S3; it never writes back and never calls Trino.
+    Live from <code>/version</code> every second. <span id="status" class="pill lag">connecting…</span></div>
+
+  <section class="flow">
+    <div class="node" id="n-trino" style="--c: var(--up)">
+      <h3>Trino <span style="font-weight:400;color:var(--muted)">(≈ Starburst)</span></h3>
+      <div class="role">Upstream writer. Each INSERT commits a new Iceberg snapshot.</div>
+      <div class="kv"><span>table</span><span>iceberg.demo.trips</span><span>writes via</span><span>scripts/writer.py</span><span>UI</span><span>localhost:8081</span></div>
+    </div>
+    <div class="edge" id="e1"><label>parquet + commit</label></div>
+    <div class="node" id="n-lake" style="--c: var(--lake)">
+      <h3>Iceberg REST + MinIO</h3>
+      <div class="role">Catalog points at the current snapshot; snapshot points at Parquet files in S3.</div>
+      <div class="kv"><span>current snapshot</span><span id="up-snap">–</span><span>bucket</span><span>s3://warehouse</span><span>console</span><span>localhost:9001</span></div>
+    </div>
+    <div class="edge" id="e2"><label>poll every <span id="interval">?</span>s</label></div>
+    <div class="node" id="n-duck" style="--c: var(--duck)">
+      <h3>duck-sidecar</h3>
+      <div class="role">DuckDB in-memory. Load snapshot → swap view → drop old copy.</div>
+      <div class="kv"><span>serving snapshot</span><span id="dk-snap">–</span><span>rows in memory</span><span id="dk-rows">–</span>
+        <span>last load</span><span id="dk-load">–</span><span>data age</span><span id="dk-age">–</span><span>sync</span><span id="dk-sync">–</span></div>
+    </div>
+    <div class="edge" id="e3"><label>localhost:8080</label></div>
+    <div class="node" id="n-app" style="--c: var(--app)">
+      <h3>app</h3>
+      <div class="role">Same pod/network namespace. Only knows <code>POST /query</code>.</div>
+      <div class="kv"><span>queries</span><span id="ap-q">–</span><span>errors</span><span id="ap-e">–</span><span>avg latency</span><span id="ap-l">–</span></div>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h2>What the app sees (query against the sidecar)</h2>
+      <div style="display:flex;gap:28px;margin-bottom:12px">
+        <div><div class="big" id="q-trips">–</div><div class="hint" style="margin:0">trips</div></div>
+        <div><div class="big" id="q-batches">–</div><div class="hint" style="margin:0">batches</div></div>
+        <div><div class="big" id="q-rev">–</div><div class="hint" style="margin:0">revenue</div></div>
+      </div>
+      <table><thead><tr><th>batch</th><th>written_at by Trino (UTC)</th><th style="text-align:right">rows</th></tr></thead><tbody id="q-batch-rows"></tbody></table>
+      <div class="hint mono" id="q-meta"></div>
+    </div>
+    <div class="card">
+      <h2>Sidecar events</h2>
+      <div class="events" id="events"></div>
+      <div class="hint">Trigger a new upstream snapshot:<br>
+        <code>docker compose run --rm tools python scripts/writer.py --rows 500</code></div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const fmtTime = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
+let lastSnap = null, lastUp = null;
+
+function flash(ids, ms = 1600) {
+  ids.forEach((id) => { $(id).classList.add(id.startsWith("e") ? "hot" : "flash"); });
+  setTimeout(() => ids.forEach((id) => $(id).classList.remove("hot", "flash")), ms);
+}
+
+async function tick() {
+  try {
+    const v = await (await fetch("/version")).json();
+    const t = v.tables.trips;
+    $("interval").textContent = v.refresh_interval_seconds;
+    $("up-snap").textContent = t.upstream_snapshot_id ?? "–";
+    $("dk-snap").textContent = t.snapshot_id ?? "–";
+    $("dk-rows").textContent = t.rows.toLocaleString();
+    $("dk-load").textContent = t.load_ms != null ? `${t.load_ms} ms` : "–";
+    $("dk-age").textContent = t.data_age_seconds != null ? `${t.data_age_seconds}s` : "–";
+    $("dk-sync").innerHTML = t.in_sync ? '<span class="pill ok">in sync</span>' : '<span class="pill lag">loading new snapshot</span>';
+    $("ap-q").textContent = v.queries.toLocaleString();
+    $("ap-e").textContent = v.query_errors;
+    $("ap-l").textContent = v.avg_query_ms != null ? `${v.avg_query_ms} ms` : "–";
+    $("status").className = "pill " + (v.ready ? "ok" : "lag");
+    $("status").textContent = v.ready ? `ready · tenant ${v.tenant}` : "loading";
+
+    if (lastUp !== null && t.upstream_snapshot_id !== lastUp) flash(["n-trino", "e1", "n-lake"]);
+    if (lastSnap !== null && t.snapshot_id !== lastSnap) flash(["e2", "n-duck", "e3", "n-app"]);
+    lastUp = t.upstream_snapshot_id; lastSnap = t.snapshot_id;
+
+    $("events").innerHTML = v.events.map((e) =>
+      `<div class="ev"><span class="t">${fmtTime(e.ts)}</span><span class="k-${e.kind}">${e.kind}</span><span>${e.msg}</span></div>`).join("");
+  } catch (e) {
+    $("status").className = "pill err"; $("status").textContent = "sidecar unreachable";
+  }
+}
+
+async function queryPanel() {
+  try {
+    const q = async (sql) => (await fetch("/query", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sql }) })).json();
+    const a = await q("SELECT count(*), count(DISTINCT batch), sum(fare_cents)/100.0 FROM trips");
+    const [trips, batches, rev] = a.rows[0];
+    $("q-trips").textContent = trips.toLocaleString();
+    $("q-batches").textContent = batches;
+    $("q-rev").textContent = "$" + Math.round(rev).toLocaleString();
+    const b = await q("SELECT batch, strftime(min(written_at), '%H:%M:%S'), count(*) FROM trips GROUP BY batch ORDER BY batch DESC LIMIT 8");
+    $("q-batch-rows").innerHTML = b.rows.map(([bt, at, n]) => `<tr><td>${bt}</td><td class="mono">${at}</td><td class="num">${n.toLocaleString()}</td></tr>`).join("");
+    $("q-meta").textContent = `answered from snapshot ${a.snapshots.trips} in ${a.elapsed_ms} ms`;
+  } catch (e) { /* sidecar not ready yet */ }
+}
+
+tick(); queryPanel();
+setInterval(tick, 1000);
+setInterval(queryPanel, 2000);
+</script>
+</body>
+</html>

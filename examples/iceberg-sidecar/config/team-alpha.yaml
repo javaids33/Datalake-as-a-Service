@@ -1,0 +1,22 @@
+# Per-tenant sidecar config. One sidecar image + one of these files = the product unit.
+tenant: team-alpha
+
+catalog:
+  uri: http://iceberg-rest:8181   # Iceberg REST catalog (Starburst commits here)
+
+s3:
+  endpoint: minio:9000            # host:port, no scheme
+  region: us-east-1
+  use_ssl: false
+  url_style: path
+  # credentials come from env (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY),
+  # i.e. a mounted secret or the pod's IAM role in a real cluster
+
+refresh_interval_seconds: 3
+
+# Only this tenant's tables (and rows) are loaded, which keeps memory bounded.
+tables:
+  - namespace: demo
+    table: trips
+    as: trips                     # name the app queries
+    # filter: "city <> 'CHI'"     # optional row filter applied at load time

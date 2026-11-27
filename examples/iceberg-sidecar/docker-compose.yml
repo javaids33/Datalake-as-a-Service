@@ -1,0 +1,142 @@
+# One-way Iceberg -> DuckDB sidecar demo.
+#
+#   upstream (outside the pod)            the "pod"
+#   ┌──────────────────────────────┐      ┌───────────────────────────────────┐
+#   │ Trino ──writes──▶ MinIO (S3) │      │ duck-sidecar  (DuckDB in-memory)  │
+#   │   └──commits──▶ Iceberg REST │ ───▶ │   poll snapshot → load → swap     │
+#   └──────────────────────────────┘ read │ app  ──▶ http://localhost:8080    │
+#                                    only └───────────────────────────────────┘
+#
+# Trino stands in for Starburst (same engine). The sidecar never talks to Trino;
+# it only reads the catalog + S3. Trino is used by the scripts to write new data
+# and to cross-check the sidecar's answers.
+
+name: iceberg-sidecar
+
+x-s3-admin: &s3-admin
+  AWS_ACCESS_KEY_ID: admin
+  AWS_SECRET_ACCESS_KEY: password
+  AWS_REGION: us-east-1
+
+services:
+  # ---------------------------------------------------------------- upstream
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console (admin / password)
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 3s
+      retries: 20
+
+  # Creates the warehouse bucket and a READ-ONLY user for the sidecar.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mc alias set local http://minio:9000 admin password
+        mc mb --ignore-existing local/warehouse
+        mc admin user add local sidecar sidecar-readonly
+        mc admin policy attach local readonly --user sidecar || true
+        echo "bucket + read-only sidecar user ready"
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.9.2
+    depends_on:
+      minio-init: { condition: service_completed_successfully }
+    environment:
+      <<: *s3-admin
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports:
+      - "8181:8181"
+    healthcheck:
+      # image has no curl; bash /dev/tcp is enough to know it's listening
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8181' || exit 1"]
+      interval: 3s
+      retries: 30
+
+  trino:
+    image: trinodb/trino:471
+    depends_on:
+      iceberg-rest: { condition: service_healthy }
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+    ports:
+      - "8081:8080"   # Trino web UI (any username)
+    healthcheck:
+      test: ["CMD-SHELL", "trino --execute 'SELECT 1' >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      retries: 40
+      start_period: 15s
+
+  # One-shot: Trino creates demo.trips and writes the first batch.
+  seed:
+    image: duck-sidecar:local   # one image, built once, reused
+    build: ./sidecar
+    depends_on:
+      trino: { condition: service_healthy }
+    command: ["python", "scripts/writer.py", "--seed", "--rows", "1000"]
+    environment:
+      TRINO_HOST: trino
+    volumes:
+      - ./scripts:/app/scripts:ro
+
+  # --------------------------------------------------------------- the "pod"
+  duck-sidecar:
+    image: duck-sidecar:local   # one image, built once, reused
+    build: ./sidecar
+    depends_on:
+      seed: { condition: service_completed_successfully }
+    environment:
+      SIDECAR_CONFIG: /config/team-alpha.yaml
+      # "mounted secret": the read-only MinIO user, not the admin
+      AWS_ACCESS_KEY_ID: sidecar
+      AWS_SECRET_ACCESS_KEY: sidecar-readonly
+    volumes:
+      - ./config:/config:ro
+    ports:
+      - "8090:8080"   # dashboard + API exposed to your laptop for the demo
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8080/health').status==200 else 1)"]
+      interval: 2s
+      retries: 60
+    deploy:
+      resources:
+        limits:
+          memory: 1g   # ~2-3x dataset; a refresh briefly holds two copies
+
+  # The application container. It shares the sidecar's network namespace,
+  # exactly like two containers in one Kubernetes pod, so "localhost:8080"
+  # IS the sidecar. It only starts once the sidecar reports ready.
+  app:
+    image: duck-sidecar:local   # one image, built once, reused
+    build: ./sidecar
+    network_mode: "service:duck-sidecar"
+    depends_on:
+      duck-sidecar: { condition: service_healthy }
+    command: ["python", "-u", "app.py"]
+    environment:
+      SIDECAR_URL: http://localhost:8080
+
+  # Toolbox for scripts: `docker compose run --rm tools python scripts/validate.py`
+  tools:
+    image: duck-sidecar:local   # one image, built once, reused
+    build: ./sidecar
+    profiles: ["tools"]
+    environment:
+      TRINO_HOST: trino
+      SIDECAR_URL: http://duck-sidecar:8080
+    volumes:
+      - ./scripts:/app/scripts:ro
