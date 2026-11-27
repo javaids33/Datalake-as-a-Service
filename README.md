@@ -1,16 +1,87 @@
 # dlsidecar — Data Lake as a Service
 
-**A sidecar container that gives any EKS pod instant, governed, federated data access.**
+**A sidecar container that gives any Kubernetes pod a SQL endpoint on `localhost`, backed by the data lake.**
 
-DuckDB handles lightweight local work inside the pod. Starburst handles heavy distributed compute across the enterprise. The query router decides which engine runs each query — automatically.
+The app container never touches S3, Iceberg, catalogs or credentials. It calls `localhost`. The sidecar keeps a fast, in-memory DuckDB copy of the tenant's Iceberg tables up to date. For heavy or cross-team work, the full design routes queries to Starburst.
 
 <p align="center">
-  <img src="docs/images/architecture-overview.svg" alt="dlsidecar architecture" width="900"/>
+  <img src="examples/iceberg-sidecar/docs/dashboard.jpg" alt="Live sidecar dashboard: Trino -> Iceberg on MinIO -> DuckDB sidecar -> app" width="900"/>
 </p>
 
 ---
 
-## The Core Idea
+## Try it in 5 minutes
+
+The read path runs locally on Docker Desktop with no cloud account:
+
+```powershell
+cd examples/iceberg-sidecar
+.\demo.ps1          # Windows   (./demo.sh on macOS / Linux / Git Bash)
+```
+
+This starts the services below and opens **http://localhost:8090**, a live diagram of data flowing down from Trino to the app.
+
+| | URL | What you see |
+|---|---|---|
+| Sidecar dashboard | http://localhost:8090 | Snapshot IDs upstream vs. served, swap events, live query results |
+| Trino UI | http://localhost:8081 | The upstream writer's queries (any username) |
+| MinIO console | http://localhost:9001 | Iceberg metadata and Parquet files in `warehouse/` (admin / password) |
+
+Write more data upstream and watch the sidecar pick it up within a couple of seconds (run from `examples/iceberg-sidecar`):
+
+```bash
+docker compose run --rm tools python scripts/writer.py --rows 500
+docker compose logs -f app duck-sidecar
+```
+
+## How the read path works
+
+```
+ upstream (outside the pod)                         the pod
+┌───────────────────────────────────────┐        ┌───────────────────────────────────────────┐
+│ Starburst/Trino ──▶ Parquet on S3     │        │ duck-sidecar (DuckDB, in-memory)          │
+│        └──commit──▶ Iceberg catalog   │──read─▶│   poll snapshot ID → load → atomic swap   │
+└───────────────────────────────────────┘  only  │ app ──▶ http://localhost:8080/query       │
+                                                 └───────────────────────────────────────────┘
+```
+
+1. **Startup.** The sidecar reads a per-tenant config (catalog URL, tables, refresh interval) and gets credentials from a mounted secret or IAM role. It loads each table into memory and records its Iceberg snapshot ID. Only then does it report ready, so Kubernetes holds traffic until the data is there.
+2. **Refresh.** It polls the catalog for each table's `current-snapshot-id`, which is one small HTTP call. When the ID changes, it loads *that exact snapshot* into a second copy and repoints the view in one transaction, then drops the old copy. Reads keep working throughout.
+3. **Serve.** The app calls `POST /query`. Every response says which snapshot answered it.
+
+Iceberg's snapshot ID *is* the version number, so there is no second versioning system. The sidecar never writes upstream; in the demo its S3 user is read-only. The product unit is **one sidecar image plus one config file per tenant**.
+
+## How we know it works
+
+[`scripts/validate.py`](examples/iceberg-sidecar/scripts/validate.py) treats Trino as the source of truth and asks Trino and DuckDB the same questions:
+
+| Check | Result |
+|---|---|
+| Sidecar serves the same Iceberg snapshot ID Trino just committed | ✅ identical |
+| `count(*)`, `sum`, distinct batches, `max(id)`, per-batch counts | ✅ identical |
+| Trino writes a new batch → sidecar detects, loads and swaps it | ✅ 0.5–1.6 s |
+| A reader querying the sidecar throughout the swap | ✅ 0 errors in ~1,000 reads |
+| Write SQL sent to the sidecar | ✅ rejected (read-only) |
+
+`ALL 11 CHECKS PASSED`. The script exits non-zero on failure, so it can be used as-is in CI. Full design notes, trade-offs and sample output are in [examples/iceberg-sidecar/README.md](examples/iceberg-sidecar/README.md).
+
+## Project status
+
+| Piece | Where | Status |
+|---|---|---|
+| One-way Iceberg → DuckDB read sidecar | [examples/iceberg-sidecar/](examples/iceberg-sidecar/) | **Runs end-to-end on Docker, validated against Trino** |
+| Full sidecar: query router, push/stream ingest, federation, governance, onboarding UI | [src/dlsidecar/](src/dlsidecar/) | Implemented with unit tests (`pytest`). Not yet exercised end-to-end against a live cluster |
+| Helm chart and deployment presets | [deploy/](deploy/) | Templates; not part of the local demo |
+
+---
+
+## The Full Design
+
+The read path above is the core. The full sidecar adds a second engine and a router: DuckDB handles lightweight local work inside the pod, Starburst handles heavy distributed and cross-team compute, and the query router chooses the engine for each query.
+
+<p align="center">
+  <img src="docs/images/architecture-overview.svg" alt="dlsidecar architecture" width="900"/>
+</p>
 
 Every team needs data. Today, they either:
 1. Stand up their own pipeline (weeks of infra work, no governance)
@@ -75,9 +146,9 @@ Five concrete scenarios showing how data flows through the system:
 
 ---
 
-## Quickstart
+## Deploying the full sidecar (Helm)
 
-### Dev mode (3 lines)
+### Dev mode
 
 ```bash
 # Add sidecar to any pod
@@ -103,6 +174,8 @@ See [deploy/examples/](deploy/examples/) for minimal-readonly, full-readwrite, a
 ---
 
 ## API Reference
+
+This is the full sidecar's API (port 8765). The runnable example exposes a smaller one on port 8080: `POST /query`, `GET /health`, `GET /version`, `GET /metrics` and `GET /` (dashboard).
 
 ### Query (pull data out)
 
@@ -260,6 +333,8 @@ dlsidecar/
     auth/                      JWT manager
     connections/               Registry with health loop
     onboarding/                Egress generator, promoter, validator, Streamlit UI
+  examples/
+    iceberg-sidecar/           Runnable Trino -> Iceberg -> DuckDB sidecar demo + validation
   deploy/
     helm/dlsidecar/            Helm chart with preset system
     examples/                  3 deployment presets
@@ -328,6 +403,8 @@ See [docs/scenarios/](docs/scenarios/) for walkthrough answers to common executi
 - [Onboarding time](docs/scenarios/05-onboarding.md) -- minutes vs weeks
 - [Iceberg lifecycle](docs/scenarios/06-iceberg-lifecycle.md) -- no separate Spark needed
 - [Federation architecture](docs/scenarios/07-federation-architecture.md) -- the routing boundary
+- [Health check guide](docs/scenarios/08-health-check-guide.md) -- preflight checks and fixes
+- [One-way Iceberg sidecar (runnable)](examples/iceberg-sidecar/README.md) -- the read path, demo and validation
 
 ---
 
